@@ -78,13 +78,21 @@ turn_message_max_bytes = 4096
 
 在 `codex-rs/` 目录：
 
+- 编译（可运行产物，Rust CLI）：`CARGO_BUILD_JOBS=$(nproc) cargo build -p codex-cli --release`
+  - 产物路径：`codex-rs/target/release/codex`
 - 格式化：`just fmt`
 - Clippy 自动修复：
   - `just fix -p codex-otel`
   - `just fix -p codex-core`
 - 单测（已跑通）：`cargo test -p codex-otel`
+- core 关键用例（推荐，覆盖本分支在 VM 环境遇到过的两个失败点）：
+  - `cargo test -p codex-core unified_exec::tests::reusing_completed_session_returns_unknown_session -- --test-threads=1`
+  - `cargo test -p codex-core shell_snapshot::tests::timed_out_snapshot_shell_is_terminated -- --test-threads=1`
 
-备注：`cargo test -p codex-core` 在当前容器环境会触发大量既有集成用例失败（依赖系统/服务能力，例如 sandbox/keyring/DBus 等）。本分支没有去“修复整套 core 测试环境”，仅保证本改动的编译与 otel 单测通过。
+备注：
+
+- `cargo test -p codex-core` 用例数量较多，建议在资源充足的环境（如 VM）按需跑，优先跑上述关键用例 + 你改到的模块相关测试。
+- 之前在容器环境里，`codex-core` 可能会因系统能力差异触发既有集成用例失败（例如 sandbox/keyring/DBus 等）；本分支没有以“修复整套 core 测试环境”为目标。
 
 ## 代码定位速查
 
@@ -93,4 +101,3 @@ turn_message_max_bytes = 4096
 - turn complete 发射点：`codex-rs/core/src/codex.rs`（`run_task` 结束/错误/取消路径）
 - tool 计数：`codex-rs/core/src/tools/registry.rs`
 - 配置与文档：`codex-rs/core/src/config/types.rs`、`docs/config.md`
-

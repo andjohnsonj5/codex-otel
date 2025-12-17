@@ -324,7 +324,8 @@ impl UnifiedExecSessionManager {
         let exit_code = entry.session.exit_code();
         let process_id = entry.process_id.clone();
 
-        if entry.session.has_exited() {
+        let has_exited = entry.session.has_exited() || exit_code.is_some();
+        if has_exited {
             let Some(entry) = store.remove(&process_id) else {
                 return SessionStatus::Unknown;
             };
