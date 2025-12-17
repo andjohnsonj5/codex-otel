@@ -320,6 +320,18 @@ pub struct OtelConfigToml {
     /// Log user prompt in traces
     pub log_user_prompt: Option<bool>,
 
+    /// Emit `codex.turn_complete` events.
+    pub log_turn_complete: Option<bool>,
+
+    /// Include user input message bodies in `codex.turn_complete`.
+    pub log_turn_inputs: Option<bool>,
+
+    /// Include the final assistant message in `codex.turn_complete`.
+    pub log_turn_output: Option<bool>,
+
+    /// Max bytes per message field when exporting turn-complete text.
+    pub turn_message_max_bytes: Option<usize>,
+
     /// Mark traces with environment (dev, staging, prod, test). Defaults to dev.
     pub environment: Option<String>,
 
@@ -334,6 +346,10 @@ pub struct OtelConfigToml {
 #[derive(Debug, Clone, PartialEq)]
 pub struct OtelConfig {
     pub log_user_prompt: bool,
+    pub log_turn_complete: bool,
+    pub log_turn_inputs: bool,
+    pub log_turn_output: bool,
+    pub turn_message_max_bytes: usize,
     pub environment: String,
     pub exporter: OtelExporterKind,
     pub trace_exporter: OtelExporterKind,
@@ -343,6 +359,10 @@ impl Default for OtelConfig {
     fn default() -> Self {
         OtelConfig {
             log_user_prompt: false,
+            log_turn_complete: true,
+            log_turn_inputs: false,
+            log_turn_output: false,
+            turn_message_max_bytes: 4096,
             environment: DEFAULT_OTEL_ENVIRONMENT.to_owned(),
             exporter: OtelExporterKind::None,
             trace_exporter: OtelExporterKind::None,

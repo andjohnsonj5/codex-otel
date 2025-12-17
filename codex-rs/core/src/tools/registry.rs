@@ -65,8 +65,11 @@ impl ToolRegistry {
         let tool_name = invocation.tool_name.clone();
         let call_id_owned = invocation.call_id.clone();
         let otel = invocation.turn.client.get_otel_manager();
+        let turn_for_telemetry = Arc::clone(&invocation.turn);
         let payload_for_response = invocation.payload.clone();
         let log_payload = payload_for_response.log_payload();
+
+        turn_for_telemetry.telemetry.record_tool_call_started();
 
         let handler = match self.handler(tool_name.as_ref()) {
             Some(handler) => handler,
@@ -81,6 +84,7 @@ impl ToolRegistry {
                     false,
                     &message,
                 );
+                turn_for_telemetry.telemetry.record_tool_call_outcome(false);
                 return Err(FunctionCallError::RespondToModel(message));
             }
         };
@@ -95,6 +99,7 @@ impl ToolRegistry {
                 false,
                 &message,
             );
+            turn_for_telemetry.telemetry.record_tool_call_outcome(false);
             return Err(FunctionCallError::Fatal(message));
         }
 
@@ -136,9 +141,15 @@ impl ToolRegistry {
                 let output = guard.take().ok_or_else(|| {
                     FunctionCallError::Fatal("tool produced no output".to_string())
                 })?;
+                turn_for_telemetry
+                    .telemetry
+                    .record_tool_call_outcome(output.success_for_logging());
                 Ok(output.into_response(&call_id_owned, &payload_for_response))
             }
-            Err(err) => Err(err),
+            Err(err) => {
+                turn_for_telemetry.telemetry.record_tool_call_outcome(false);
+                Err(err)
+            }
         }
     }
 }

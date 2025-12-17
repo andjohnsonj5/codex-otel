@@ -546,6 +546,10 @@ tool-approval decisions, and the result of every tool invocation. Export is
 environment = "staging"   # defaults to "dev"
 exporter = "none"          # defaults to "none"; set to otlp-http or otlp-grpc to send events
 log_user_prompt = false    # defaults to false; redact prompt text unless explicitly enabled
+log_turn_complete = true   # defaults to true; emit codex.turn_complete
+log_turn_inputs = false    # defaults to false; include user input bodies in codex.turn_complete
+log_turn_output = false    # defaults to false; include last assistant message in codex.turn_complete
+turn_message_max_bytes = 4096 # defaults to 4096; truncation limit for turn-complete text fields
 ```
 
 Codex tags every exported event with `service.name = $ORIGINATOR` (the same
@@ -558,7 +562,7 @@ crate—the events listed below—is forwarded to the exporter.
 
 Every event shares a common set of metadata fields: `event.timestamp`,
 `conversation.id`, `app.version`, `auth_mode` (when available),
-`user.account_id` (when available), `user.email` (when available), `terminal.type`, `model`, and `slug`.
+`turn.id` (when available), `user.account_id` (when available), `user.email` (when available), `terminal.type`, `model`, and `slug`.
 
 With OTEL enabled Codex emits the following event types (in addition to the
 metadata above):
@@ -603,6 +607,18 @@ metadata above):
   - `duration_ms` (execution time for the tool)
   - `success` (`"true"` or `"false"`)
   - `output`
+- `codex.turn_complete`
+  - `turn.id`
+  - `thread.id`
+  - `status` (`success`, `error`, or `cancelled`)
+  - `duration_ms`
+  - `cwd`
+  - `input_messages_count`
+  - `tool_calls.count`
+  - `tool_calls.failed_count`
+  - `error.message` (when `status != success`)
+  - `input_messages` (optional; gated by `log_turn_inputs`)
+  - `last_assistant_message` (optional; gated by `log_turn_output`)
 
 These event shapes may change as we iterate.
 

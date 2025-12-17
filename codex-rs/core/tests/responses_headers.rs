@@ -78,6 +78,10 @@ async fn responses_stream_includes_subagent_header_on_review() {
         Some("test@test.com".to_string()),
         Some(auth_mode),
         false,
+        true,
+        false,
+        false,
+        4096,
         "test".to_string(),
         session_source.clone(),
     );
@@ -173,6 +177,10 @@ async fn responses_stream_includes_subagent_header_on_other() {
         Some("test@test.com".to_string()),
         Some(auth_mode),
         false,
+        true,
+        false,
+        false,
+        4096,
         "test".to_string(),
         session_source.clone(),
     );
@@ -267,6 +275,10 @@ async fn responses_respects_model_family_overrides_from_config() {
         Some("test@test.com".to_string()),
         auth_mode,
         false,
+        true,
+        false,
+        false,
+        4096,
         "test".to_string(),
         session_source.clone(),
     );

@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
+use std::time::Instant;
 
 use crate::AuthManager;
 use crate::SandboxState;
@@ -147,6 +148,8 @@ use crate::util::backoff;
 use codex_async_utils::OrCancelExt;
 use codex_execpolicy::Policy as ExecPolicy;
 use codex_otel::otel_manager::OtelManager;
+use codex_otel::otel_manager::TurnCompleteStatus;
+use codex_otel::otel_manager::TurnCompleteSummary;
 use codex_protocol::config_types::ReasoningSummary as ReasoningSummaryConfig;
 use codex_protocol::models::ContentItem;
 use codex_protocol::models::ResponseInputItem;
@@ -348,11 +351,37 @@ pub(crate) struct Session {
     next_internal_sub_id: AtomicU64,
 }
 
+#[derive(Debug, Default)]
+pub(crate) struct TurnTelemetry {
+    tool_calls_count: AtomicU64,
+    tool_calls_failed_count: AtomicU64,
+}
+
+impl TurnTelemetry {
+    pub(crate) fn record_tool_call_started(&self) {
+        self.tool_calls_count.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn record_tool_call_outcome(&self, success: bool) {
+        if !success {
+            self.tool_calls_failed_count.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    pub(crate) fn tool_call_counts(&self) -> (u64, u64) {
+        (
+            self.tool_calls_count.load(Ordering::Relaxed),
+            self.tool_calls_failed_count.load(Ordering::Relaxed),
+        )
+    }
+}
+
 /// The context needed for a single turn of the conversation.
 #[derive(Debug)]
 pub(crate) struct TurnContext {
     pub(crate) sub_id: String,
     pub(crate) client: ModelClient,
+    pub(crate) telemetry: TurnTelemetry,
     /// The session's current working directory. All relative paths provided by
     /// the model as well as sandbox policies are resolved against this path
     /// instead of `std::env::current_dir()`.
@@ -492,10 +521,13 @@ impl Session {
         conversation_id: ConversationId,
         sub_id: String,
     ) -> TurnContext {
-        let otel_manager = otel_manager.clone().with_model(
-            session_configuration.model.as_str(),
-            model_family.get_model_slug(),
-        );
+        let otel_manager = otel_manager
+            .clone()
+            .with_model(
+                session_configuration.model.as_str(),
+                model_family.get_model_slug(),
+            )
+            .with_turn_id(sub_id.clone());
 
         let per_turn_config = Arc::new(per_turn_config);
         let client = ModelClient::new(
@@ -518,6 +550,7 @@ impl Session {
         TurnContext {
             sub_id,
             client,
+            telemetry: TurnTelemetry::default(),
             cwd: session_configuration.cwd.clone(),
             developer_instructions: session_configuration.developer_instructions.clone(),
             base_instructions: session_configuration.base_instructions.clone(),
@@ -630,6 +663,10 @@ impl Session {
             auth_manager.auth().and_then(|a| a.get_account_email()),
             auth_manager.auth().map(|a| a.mode),
             config.otel.log_user_prompt,
+            config.otel.log_turn_complete,
+            config.otel.log_turn_inputs,
+            config.otel.log_turn_output,
+            config.otel.turn_message_max_bytes,
             terminal::user_agent(),
             session_configuration.session_source.clone(),
         );
@@ -2051,10 +2088,14 @@ async fn spawn_review_thread(
     per_turn_config.model_reasoning_summary = ReasoningSummaryConfig::Detailed;
     per_turn_config.features = review_features.clone();
 
-    let otel_manager = parent_turn_context.client.get_otel_manager().with_model(
-        config.review_model.as_str(),
-        review_model_family.slug.as_str(),
-    );
+    let otel_manager = parent_turn_context
+        .client
+        .get_otel_manager()
+        .with_model(
+            config.review_model.as_str(),
+            review_model_family.slug.as_str(),
+        )
+        .with_turn_id(sub_id.clone());
 
     let per_turn_config = Arc::new(per_turn_config);
     let client = ModelClient::new(
@@ -2072,6 +2113,7 @@ async fn spawn_review_thread(
     let review_turn_context = TurnContext {
         sub_id: sub_id.to_string(),
         client,
+        telemetry: TurnTelemetry::default(),
         tools_config,
         ghost_snapshot: parent_turn_context.ghost_snapshot.clone(),
         developer_instructions: None,
@@ -2150,6 +2192,9 @@ pub(crate) async fn run_task(
     if input.is_empty() {
         return None;
     }
+
+    let turn_started_at = Instant::now();
+
     let event = EventMsg::TaskStarted(TaskStartedEvent {
         model_context_window: turn_context.client.get_model_context_window(),
     });
@@ -2256,6 +2301,24 @@ pub(crate) async fn run_task(
 
                 if !needs_follow_up {
                     last_agent_message = turn_last_agent_message;
+                    let duration = turn_started_at.elapsed();
+                    let (tool_calls_count, tool_calls_failed_count) =
+                        turn_context.telemetry.tool_call_counts();
+                    turn_context
+                        .client
+                        .get_otel_manager()
+                        .turn_complete(&TurnCompleteSummary {
+                            thread_id: sess.conversation_id.to_string(),
+                            turn_id: turn_context.sub_id.clone(),
+                            status: TurnCompleteStatus::Success,
+                            duration,
+                            cwd: turn_context.cwd.display().to_string(),
+                            input_messages: turn_input_messages.clone(),
+                            last_assistant_message: last_agent_message.clone(),
+                            tool_calls_count,
+                            tool_calls_failed_count,
+                            error_message: None,
+                        });
                     sess.notifier()
                         .notify(&UserNotification::AgentTurnComplete {
                             thread_id: sess.conversation_id.to_string(),
@@ -2269,6 +2332,24 @@ pub(crate) async fn run_task(
                 continue;
             }
             Err(CodexErr::TurnAborted) => {
+                let duration = turn_started_at.elapsed();
+                let (tool_calls_count, tool_calls_failed_count) =
+                    turn_context.telemetry.tool_call_counts();
+                turn_context
+                    .client
+                    .get_otel_manager()
+                    .turn_complete(&TurnCompleteSummary {
+                        thread_id: sess.conversation_id.to_string(),
+                        turn_id: turn_context.sub_id.clone(),
+                        status: TurnCompleteStatus::Cancelled,
+                        duration,
+                        cwd: turn_context.cwd.display().to_string(),
+                        input_messages: turn_input_messages.clone(),
+                        last_assistant_message: last_agent_message.clone(),
+                        tool_calls_count,
+                        tool_calls_failed_count,
+                        error_message: Some("turn aborted".to_string()),
+                    });
                 // Aborted turn is reported via a different event.
                 break;
             }
@@ -2281,6 +2362,24 @@ pub(crate) async fn run_task(
             }
             Err(e) => {
                 info!("Turn error: {e:#}");
+                let duration = turn_started_at.elapsed();
+                let (tool_calls_count, tool_calls_failed_count) =
+                    turn_context.telemetry.tool_call_counts();
+                turn_context
+                    .client
+                    .get_otel_manager()
+                    .turn_complete(&TurnCompleteSummary {
+                        thread_id: sess.conversation_id.to_string(),
+                        turn_id: turn_context.sub_id.clone(),
+                        status: TurnCompleteStatus::Error,
+                        duration,
+                        cwd: turn_context.cwd.display().to_string(),
+                        input_messages: turn_input_messages.clone(),
+                        last_assistant_message: last_agent_message.clone(),
+                        tool_calls_count,
+                        tool_calls_failed_count,
+                        error_message: Some(e.to_string()),
+                    });
                 let event = EventMsg::Error(e.to_error_event(None));
                 sess.send_event(&turn_context, event).await;
                 // let the user continue the conversation
@@ -3016,6 +3115,10 @@ mod tests {
             Some("test@test.com".to_string()),
             Some(AuthMode::ChatGPT),
             false,
+            config.otel.log_turn_complete,
+            config.otel.log_turn_inputs,
+            config.otel.log_turn_output,
+            config.otel.turn_message_max_bytes,
             "test".to_string(),
             session_source,
         )

@@ -84,6 +84,10 @@ async fn run_request(input: Vec<ResponseItem>) -> Value {
         Some("test@test.com".to_string()),
         Some(AuthMode::ApiKey),
         false,
+        true,
+        false,
+        false,
+        4096,
         "test".to_string(),
         SessionSource::Exec,
     );

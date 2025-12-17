@@ -85,6 +85,10 @@ async fn run_stream_with_bytes(sse_body: &[u8]) -> Vec<ResponseEvent> {
         Some("test@test.com".to_string()),
         auth_mode,
         false,
+        true,
+        false,
+        false,
+        4096,
         "test".to_string(),
         SessionSource::Exec,
     );

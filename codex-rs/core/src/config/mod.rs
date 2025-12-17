@@ -1237,6 +1237,10 @@ impl Config {
             otel: {
                 let t: OtelConfigToml = cfg.otel.unwrap_or_default();
                 let log_user_prompt = t.log_user_prompt.unwrap_or(false);
+                let log_turn_complete = t.log_turn_complete.unwrap_or(true);
+                let log_turn_inputs = t.log_turn_inputs.unwrap_or(false);
+                let log_turn_output = t.log_turn_output.unwrap_or(false);
+                let turn_message_max_bytes = t.turn_message_max_bytes.unwrap_or(4096);
                 let environment = t
                     .environment
                     .unwrap_or(DEFAULT_OTEL_ENVIRONMENT.to_string());
@@ -1244,6 +1248,10 @@ impl Config {
                 let trace_exporter = t.trace_exporter.unwrap_or_else(|| exporter.clone());
                 OtelConfig {
                     log_user_prompt,
+                    log_turn_complete,
+                    log_turn_inputs,
+                    log_turn_output,
+                    turn_message_max_bytes,
                     environment,
                     exporter,
                     trace_exporter,

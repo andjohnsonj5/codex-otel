@@ -334,6 +334,14 @@ experimental_use_freeform_apply_patch = false
 [otel]
 # Include user prompt text in logs. Default: false
 log_user_prompt = false
+# Emit codex.turn_complete events. Default: true
+log_turn_complete = true
+# Include user input bodies in codex.turn_complete. Default: false
+log_turn_inputs = false
+# Include last assistant message in codex.turn_complete. Default: false
+log_turn_output = false
+# Max bytes per message field in codex.turn_complete. Default: 4096
+turn_message_max_bytes = 4096
 # Environment label applied to telemetry. Default: "dev"
 environment = "dev"
 # Exporter: none (default) | otlp-http | otlp-grpc

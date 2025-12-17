@@ -12,6 +12,7 @@ use codex_protocol::protocol::ReviewDecision;
 use codex_protocol::protocol::SandboxPolicy;
 use codex_protocol::protocol::SessionSource;
 use codex_protocol::user_input::UserInput;
+use codex_utils_string::take_bytes_at_char_boundary;
 use eventsource_stream::Event as StreamEvent;
 use eventsource_stream::EventStreamError as StreamError;
 use reqwest::Error;
@@ -35,15 +36,42 @@ pub enum ToolDecisionSource {
     User,
 }
 
+#[derive(Debug, Clone, Copy, Display)]
+#[strum(serialize_all = "snake_case")]
+pub enum TurnCompleteStatus {
+    Success,
+    Error,
+    Cancelled,
+}
+
+#[derive(Debug, Clone)]
+pub struct TurnCompleteSummary {
+    pub thread_id: String,
+    pub turn_id: String,
+    pub status: TurnCompleteStatus,
+    pub duration: Duration,
+    pub cwd: String,
+    pub input_messages: Vec<String>,
+    pub last_assistant_message: Option<String>,
+    pub tool_calls_count: u64,
+    pub tool_calls_failed_count: u64,
+    pub error_message: Option<String>,
+}
+
 #[derive(Debug, Clone)]
 pub struct OtelEventMetadata {
     conversation_id: ConversationId,
+    turn_id: Option<String>,
     auth_mode: Option<String>,
     account_id: Option<String>,
     account_email: Option<String>,
     model: String,
     slug: String,
     log_user_prompts: bool,
+    log_turn_complete: bool,
+    log_turn_inputs: bool,
+    log_turn_output: bool,
+    turn_message_max_bytes: usize,
     app_version: &'static str,
     terminal_type: String,
 }
@@ -64,6 +92,10 @@ impl OtelManager {
         account_email: Option<String>,
         auth_mode: Option<AuthMode>,
         log_user_prompts: bool,
+        log_turn_complete: bool,
+        log_turn_inputs: bool,
+        log_turn_output: bool,
+        turn_message_max_bytes: usize,
         terminal_type: String,
         session_source: SessionSource,
     ) -> OtelManager {
@@ -76,12 +108,17 @@ impl OtelManager {
         Self {
             metadata: OtelEventMetadata {
                 conversation_id,
+                turn_id: None,
                 auth_mode: auth_mode.map(|m| m.to_string()),
                 account_id,
                 account_email,
                 model: model.to_owned(),
                 slug: slug.to_owned(),
                 log_user_prompts,
+                log_turn_complete,
+                log_turn_inputs,
+                log_turn_output,
+                turn_message_max_bytes,
                 app_version: env!("CARGO_PKG_VERSION"),
                 terminal_type,
             },
@@ -96,8 +133,74 @@ impl OtelManager {
         manager
     }
 
+    pub fn with_turn_id(&self, turn_id: impl Into<String>) -> Self {
+        let mut manager = self.clone();
+        manager.metadata.turn_id = Some(turn_id.into());
+        manager
+    }
+
     pub fn current_span(&self) -> &Span {
         &self.session_span
+    }
+
+    pub fn turn_complete(&self, summary: &TurnCompleteSummary) {
+        if !self.metadata.log_turn_complete {
+            return;
+        }
+
+        let input_messages = if self.metadata.log_turn_inputs {
+            let sanitized = summary
+                .input_messages
+                .iter()
+                .map(|message| sanitize_and_truncate(message, self.metadata.turn_message_max_bytes))
+                .collect::<Vec<_>>();
+            Some(serde_json::to_string(&sanitized).unwrap_or_else(|_| "[]".to_string()))
+        } else {
+            None
+        };
+
+        let last_assistant_message = if self.metadata.log_turn_output {
+            summary
+                .last_assistant_message
+                .as_ref()
+                .map(|message| sanitize_and_truncate(message, self.metadata.turn_message_max_bytes))
+        } else {
+            None
+        };
+
+        let error_message = match summary.status {
+            TurnCompleteStatus::Success => None,
+            TurnCompleteStatus::Error | TurnCompleteStatus::Cancelled => {
+                summary.error_message.as_ref().map(|message| {
+                    sanitize_and_truncate(message, self.metadata.turn_message_max_bytes)
+                })
+            }
+        };
+
+        tracing::event!(
+            tracing::Level::INFO,
+            event.name = "codex.turn_complete",
+            event.timestamp = %timestamp(),
+            conversation.id = %self.metadata.conversation_id,
+            thread.id = %summary.thread_id,
+            turn.id = self.metadata.turn_id.as_deref(),
+            app.version = %self.metadata.app_version,
+            auth_mode = self.metadata.auth_mode,
+            user.account_id = self.metadata.account_id,
+            user.email = self.metadata.account_email,
+            terminal.type = %self.metadata.terminal_type,
+            model = %self.metadata.model,
+            slug = %self.metadata.slug,
+            status = %summary.status,
+            duration_ms = %summary.duration.as_millis(),
+            cwd = %summary.cwd,
+            input_messages_count = %summary.input_messages.len(),
+            tool_calls.count = %summary.tool_calls_count,
+            tool_calls.failed_count = %summary.tool_calls_failed_count,
+            error.message = error_message.as_deref(),
+            input_messages = input_messages.as_deref(),
+            last_assistant_message = last_assistant_message.as_deref(),
+        );
     }
 
     pub fn record_responses(&self, handle_responses_span: &Span, event: &ResponseEvent) {
@@ -138,6 +241,7 @@ impl OtelManager {
             event.name = "codex.conversation_starts",
             event.timestamp = %timestamp(),
             conversation.id = %self.metadata.conversation_id,
+            turn.id = self.metadata.turn_id.as_deref(),
             app.version = %self.metadata.app_version,
             auth_mode = self.metadata.auth_mode,
             user.account_id = self.metadata.account_id,
@@ -187,6 +291,7 @@ impl OtelManager {
             event.name = "codex.api_request",
             event.timestamp = %timestamp(),
             conversation.id = %self.metadata.conversation_id,
+            turn.id = self.metadata.turn_id.as_deref(),
             app.version = %self.metadata.app_version,
             auth_mode = self.metadata.auth_mode,
             user.account_id = self.metadata.account_id,
@@ -255,6 +360,7 @@ impl OtelManager {
             event.timestamp = %timestamp(),
             event.kind = %kind,
             conversation.id = %self.metadata.conversation_id,
+            turn.id = self.metadata.turn_id.as_deref(),
             app.version = %self.metadata.app_version,
             auth_mode = self.metadata.auth_mode,
             user.account_id = self.metadata.account_id,
@@ -277,6 +383,7 @@ impl OtelManager {
                 event.timestamp = %timestamp(),
                 event.kind = %kind,
                 conversation.id = %self.metadata.conversation_id,
+                turn.id = self.metadata.turn_id.as_deref(),
                 app.version = %self.metadata.app_version,
                 auth_mode = self.metadata.auth_mode,
                 user.account_id = self.metadata.account_id,
@@ -292,6 +399,7 @@ impl OtelManager {
                 event.name = "codex.sse_event",
                 event.timestamp = %timestamp(),
                 conversation.id = %self.metadata.conversation_id,
+                turn.id = self.metadata.turn_id.as_deref(),
                 app.version = %self.metadata.app_version,
                 auth_mode = self.metadata.auth_mode,
                 user.account_id = self.metadata.account_id,
@@ -315,6 +423,7 @@ impl OtelManager {
             event.kind = %"response.completed",
             event.timestamp = %timestamp(),
             conversation.id = %self.metadata.conversation_id,
+            turn.id = self.metadata.turn_id.as_deref(),
             app.version = %self.metadata.app_version,
             auth_mode = self.metadata.auth_mode,
             user.account_id = self.metadata.account_id,
@@ -340,6 +449,7 @@ impl OtelManager {
             event.timestamp = %timestamp(),
             event.kind = %"response.completed",
             conversation.id = %self.metadata.conversation_id,
+            turn.id = self.metadata.turn_id.as_deref(),
             app.version = %self.metadata.app_version,
             auth_mode = self.metadata.auth_mode,
             user.account_id = self.metadata.account_id,
@@ -375,6 +485,7 @@ impl OtelManager {
             event.name = "codex.user_prompt",
             event.timestamp = %timestamp(),
             conversation.id = %self.metadata.conversation_id,
+            turn.id = self.metadata.turn_id.as_deref(),
             app.version = %self.metadata.app_version,
             auth_mode = self.metadata.auth_mode,
             user.account_id = self.metadata.account_id,
@@ -399,6 +510,7 @@ impl OtelManager {
             event.name = "codex.tool_decision",
             event.timestamp = %timestamp(),
             conversation.id = %self.metadata.conversation_id,
+            turn.id = self.metadata.turn_id.as_deref(),
             app.version = %self.metadata.app_version,
             auth_mode = self.metadata.auth_mode,
             user.account_id = self.metadata.account_id,
@@ -452,6 +564,7 @@ impl OtelManager {
             event.name = "codex.tool_result",
             event.timestamp = %timestamp(),
             conversation.id = %self.metadata.conversation_id,
+            turn.id = self.metadata.turn_id.as_deref(),
             app.version = %self.metadata.app_version,
             auth_mode = self.metadata.auth_mode,
             user.account_id = self.metadata.account_id,
@@ -482,6 +595,7 @@ impl OtelManager {
             event.name = "codex.tool_result",
             event.timestamp = %timestamp(),
             conversation.id = %self.metadata.conversation_id,
+            turn.id = self.metadata.turn_id.as_deref(),
             app.version = %self.metadata.app_version,
             auth_mode = self.metadata.auth_mode,
             user.account_id = self.metadata.account_id,
@@ -533,4 +647,127 @@ impl OtelManager {
 
 fn timestamp() -> String {
     Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true)
+}
+
+fn sanitize_and_truncate(input: &str, max_bytes: usize) -> String {
+    let sanitized = sanitize_text_for_telemetry(input);
+    truncate_with_ellipsis(&sanitized, max_bytes)
+}
+
+fn truncate_with_ellipsis(input: &str, max_bytes: usize) -> String {
+    if input.len() <= max_bytes {
+        return input.to_string();
+    }
+    if max_bytes == 0 {
+        return String::new();
+    }
+    if max_bytes <= 3 {
+        return take_bytes_at_char_boundary(input, max_bytes).to_string();
+    }
+    let head = take_bytes_at_char_boundary(input, max_bytes - 3);
+    format!("{head}...")
+}
+
+fn sanitize_text_for_telemetry(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\x1b' => {
+                // ANSI escapes (best-effort): CSI (ESC [ ...), OSC (ESC ] ... BEL / ST), etc.
+                i += 1;
+                if i >= bytes.len() {
+                    break;
+                }
+                match bytes[i] {
+                    b'[' => {
+                        // CSI: ESC [ 0..n bytes in 0x20..0x3F, then final byte 0x40..0x7E.
+                        i += 1;
+                        while i < bytes.len() {
+                            let b = bytes[i];
+                            i += 1;
+                            if (0x40..=0x7e).contains(&b) {
+                                break;
+                            }
+                        }
+                    }
+                    b']' => {
+                        // OSC: ESC ] ... BEL (0x07) or ST (ESC \)
+                        i += 1;
+                        while i < bytes.len() {
+                            if bytes[i] == 0x07 {
+                                i += 1;
+                                break;
+                            }
+                            if bytes[i] == b'\x1b' && bytes.get(i + 1) == Some(&b'\\') {
+                                i += 2;
+                                break;
+                            }
+                            i += 1;
+                        }
+                    }
+                    _ => {
+                        // Unknown escape; drop the introducer byte.
+                        i += 1;
+                    }
+                }
+            }
+            b'\n' => {
+                out.push('\n');
+                i += 1;
+            }
+            b'\r' => {
+                out.push('\n');
+                i += 1;
+            }
+            b'\t' => {
+                out.push(' ');
+                i += 1;
+            }
+            b if b < 0x20 || b == 0x7f => {
+                out.push(' ');
+                i += 1;
+            }
+            _ => {
+                let ch = input[i..].chars().next().unwrap_or('\u{FFFD}');
+                out.push(ch);
+                i += ch.len_utf8();
+            }
+        }
+    }
+
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_strips_ansi_csi_sequences() {
+        assert_eq!(sanitize_text_for_telemetry("\x1b[31mRED\x1b[0m"), "RED");
+    }
+
+    #[test]
+    fn sanitize_strips_ansi_osc_sequences() {
+        let osc_link = "\x1b]8;;https://example.com\x07";
+        assert_eq!(
+            sanitize_text_for_telemetry(&format!("hi{osc_link}there")),
+            "hithere"
+        );
+    }
+
+    #[test]
+    fn sanitize_normalizes_control_characters() {
+        assert_eq!(sanitize_text_for_telemetry("a\rb\tc\u{0007}d"), "a\nb c d");
+    }
+
+    #[test]
+    fn truncate_with_ellipsis_respects_max_bytes() {
+        assert_eq!(truncate_with_ellipsis("abcdef", 5), "ab...");
+        assert_eq!(truncate_with_ellipsis("abcdef", 3), "abc");
+        assert_eq!(truncate_with_ellipsis("abcdef", 0), "");
+    }
 }
