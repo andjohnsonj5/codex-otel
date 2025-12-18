@@ -541,6 +541,8 @@ tool-approval decisions, and the result of every tool invocation. Export is
 **disabled by default** so local runs remain self-contained. Opt in by adding an
 `[otel]` table and choosing an exporter.
 
+For an end-to-end setup guide (including isolated `CODEX_HOME`, a minimal local OTLP receiver, and the two key events `codex.user_prompt` / `codex.turn_complete`), see `docs/otel.md`.
+
 ```toml
 [otel]
 environment = "staging"   # defaults to "dev"
